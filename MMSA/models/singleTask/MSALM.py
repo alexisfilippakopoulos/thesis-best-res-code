@@ -723,12 +723,15 @@ class msaLMMixin(nn.Module):
         )"""
         ca_layers = nn.ModuleList(
             [
-                MoeMMBlock(
-                    self.msa_config["mmgpt"], layer_idx, top_k=2
+                (
+                    MoeMMBlockNoIdentity(self.msa_config["mmgpt"], layer_idx, top_k=2)
+                    if layer_idx in [5, 6, 7]
+                    else MoeMMBlock(self.msa_config["mmgpt"], layer_idx, top_k=2)
                 )
-                for layer_idx in range(len(ca_list))
+                for layer_idx in ca_list
             ]
         )
+
         
         all_layers = []
         for idx in range(len(old_decoder_blocks)):
@@ -1360,6 +1363,128 @@ class MoeMMBlock(nn.Module):
                     expert_output = expert(x_q[b:b+1], context[b:b+1])
                 else:
                     expert_output = expert(x_q[b:b+1], None)
+
+                delta_x_f[b:b+1] += weight * expert_output
+
+        x_f_updated = x_q + self.gate_1(self.alpha_1) * delta_x_f
+
+        if self.combine:
+            # torch.Size([32, 59, 768])
+            x_comb = torch.cat((x_prev, x_f_updated), dim=1)
+            # PAPER: gated cross-attention version (torch.Size([32, 59, 768]))
+            x_f_updated = x_comb + self.gate_2(self.alpha_2) * self.mlp(self.ln_2(x_comb))
+            # ablation: no-gate version
+            # x = x_comb + self.mlp(self.ln_2(x_comb))
+            # x = x_comb + self.mlp(self.ln_2(x_comb))
+        else:
+            # vanilla cross-attention implementation
+            x_f_updated = x_f_updated + self.gate_2(self.alpha_2) * self.mlp(self.ln_2(x_f_updated))
+        # x = (x, cache)
+        x_f_updated = (x_f_updated,)
+        return x_f_updated
+    
+
+class MoeMMBlockNoIdentity(nn.Module):
+    """
+    Mixture-of-Experts Multimodal Block with Cross-Attention
+    """
+
+    def __init__(self, config, layer_idx, top_k):
+        super().__init__()
+        self.idx = layer_idx
+        self.top_k = top_k
+        self.lm_flavor = config.get("type", "llama")
+
+        self.audio_expert = AudioExpert(config, idx=layer_idx)
+        self.visual_expert = VisualExpert(config, idx=layer_idx)
+        self.av_expert = AudioVisualExpert(config, idx=layer_idx)
+        #self.identity_expert = IdentityExpert(config, idx=layer_idx)
+
+        self.experts = nn.ModuleList([
+            self.audio_expert,
+            self.visual_expert,
+            self.av_expert,
+            #self.identity_expert,
+        ])
+
+        self.router = SparseRouter(config, n_experts=len(self.experts), top_k=top_k, idx=layer_idx)
+
+        if "gpt" in self.lm_flavor:
+            self.kdim = config.get("kv_dim", config.n_embd)
+            self.ln_1 = LayerNorm(config.n_embd, config.bias)
+            self.ln_2 = LayerNorm(config.n_embd, config.bias)
+            if config.use_lora:
+                self.mlp = LoRA_MLP(config)
+            else:
+                self.mlp = MLP(config)
+        else: 
+            self.ln_1 = _LlamaRMSNorm(config.n_embd)
+            self.ln_2 = _LlamaRMSNorm(config.n_embd)
+            self.kdim = config.get("kv_dim", config.n_embd)
+            self.mlp = _LlamaMLP_LoRA(config) # adopt this to initialize at the same
+
+        print(f"Ongoing with ----- {config.gating} ----- gating")
+        self.gate_1 = nn.Sigmoid()
+        self.gate_2 = nn.Sigmoid()
+
+        init_value = config.get("init_gate", 0)
+        print(f"idx is {layer_idx}")
+        print(f"{init_value}")
+        if config.get("init_gate_2", None):
+            init_value_2 = config.get("init_gate_2")
+        else:
+            init_value_2 = init_value
+        if self.idx == -1:
+            self.alpha_1 = nn.Parameter(init_value * torch.ones(1))
+            self.alpha_2 = nn.Parameter(init_value_2 * torch.ones(1))
+        else:
+            self.alpha_1 = nn.Parameter(init_value[layer_idx] * torch.ones(1))
+            self.alpha_2 = nn.Parameter(init_value_2[layer_idx] * torch.ones(1))
+
+        # combined cross-attention
+        self.combine = config.get("combine", False)
+        self.reset_expert_usage_stats()
+
+    def reset_expert_usage_stats(self):
+        self.expert_usage_stats = {
+            'layer_idx': self.idx,
+            0: 0, # audio expert
+            1: 0, # visual expert
+            2: 0, # av expert
+        #    3: 0, # identity expert
+        }
+
+    def get_expert_usage_stats(self):
+        return self.expert_usage_stats.copy()
+
+    def forward(self, x_q, z_a, z_v, z_av, x_prev=None, x_kv=None):
+        #import pdb; pdb.set_trace()
+        x_q = x_q[0]
+        B, _, D = x_q.size()
+        norm_x_q = self.ln_1(x_q)
+
+        top_k_weights, top_k_indices, all_weights = self.router(norm_x_q)
+
+        delta_x_f = torch.zeros_like(x_q)
+
+        context_map = {
+            0: z_a,   # Audio expert
+            1: z_v,   # Visual expert
+            2: z_av,  # AV expert
+        #    3: None,  # Identity expert (doesn't need context)
+        }
+
+        for b in range(B):
+            for k in range(self.top_k):
+                expert_idx = top_k_indices[b, k].item()
+                self.expert_usage_stats[expert_idx] += 1
+                weight = top_k_weights[b, k]
+                
+                # Get expert and corresponding context
+                expert = self.experts[expert_idx]
+                context = context_map[expert_idx]
+
+                expert_output = expert(x_q[b:b+1], context[b:b+1])
 
                 delta_x_f[b:b+1] += weight * expert_output
 
