@@ -1198,6 +1198,40 @@ class Identity(nn.Module):
     def forward(self, x):
         return x
     
+
+class LightweightFFN(nn.Module):
+    """
+    A lightweight point-wise FFN:
+        d_model -> d_ff -> d_model
+    with GELU activation, dropout, and layer scale for stable training.
+    """
+    def __init__(self, d_model=768, d_ff=512, dropout=0.1, init_scale=0.1):
+        super().__init__()
+        self.w1 = nn.Linear(d_model, d_ff)
+        self.w2 = nn.Linear(d_ff, d_model)
+        self.dropout = nn.Dropout(dropout)
+        self.activation = nn.GELU()
+        
+        # layer scale init (ConvNeXt style)
+        self.layer_scale = nn.Parameter(torch.ones(d_model) * init_scale)
+
+    def forward(self, x):
+        """
+        x: Tensor of shape (batch, seq_len, d_model)
+        """
+        residual = x
+        
+        # FFN
+        x = self.w1(x)
+        x = self.activation(x)
+        x = self.dropout(x)
+        x = self.w2(x)
+        x = self.dropout(x)
+
+        # residual + per-channel scaling
+        return residual + self.layer_scale * x
+
+    
 class FusionExpert(nn.Module):
     def __init__(self, config, expert_type, idx):
         super().__init__()
@@ -1267,16 +1301,20 @@ class MoeMMBlock(nn.Module):
         self.top_k = top_k
         self.lm_flavor = config.get("type", "llama")
 
+        self.audio_ffn = LightweightFFN(d_model=768, d_ff=512, dropout=0.1, init_scale=0.1)
+        self.visual_ffn = LightweightFFN(d_model=768, d_ff=512, dropout=0.1, init_scale=0.1)
+        self.av_ffn = LightweightFFN(d_model=768, d_ff=512, dropout=0.1, init_scale=0.1)
+
         self.audio_expert = AudioExpert(config, idx=layer_idx)
         self.visual_expert = VisualExpert(config, idx=layer_idx)
         self.av_expert = AudioVisualExpert(config, idx=layer_idx)
-        self.identity_expert = IdentityExpert(config, idx=layer_idx)
+        #self.identity_expert = IdentityExpert(config, idx=layer_idx)
 
         self.experts = nn.ModuleList([
             self.audio_expert,
             self.visual_expert,
             self.av_expert,
-            self.identity_expert,
+            #self.identity_expert,
         ])
 
         self.router = SparseRouter(config, n_experts=len(self.experts), top_k=top_k, idx=layer_idx)
@@ -1323,7 +1361,7 @@ class MoeMMBlock(nn.Module):
             0: 0, # audio expert
             1: 0, # visual expert
             2: 0, # av expert
-            3: 0, # identity expert
+            #3: 0, # identity expert
         }
 
     def get_expert_usage_stats(self):
@@ -1340,10 +1378,10 @@ class MoeMMBlock(nn.Module):
         delta_x_f = torch.zeros_like(x_q)
 
         context_map = {
-            0: z_a,   # Audio expert
-            1: z_v,   # Visual expert
-            2: z_av,  # AV expert
-            3: None,  # Identity expert (doesn't need context)
+            0: self.audio_ffn(z_a),   # Audio expert
+            1: self.visual_ffn(z_v),   # Visual expert
+            2: self.av_ffn(z_av),  # AV expert
+            #3: None,  # Identity expert (doesn't need context)
         }
 
         for b in range(B):
@@ -1356,10 +1394,7 @@ class MoeMMBlock(nn.Module):
                 expert = self.experts[expert_idx]
                 context = context_map[expert_idx]
 
-                if context is not None:
-                    expert_output = expert(x_q[b:b+1], context[b:b+1])
-                else:
-                    expert_output = expert(x_q[b:b+1], None)
+                expert_output = expert(x_q[b:b+1], context[b:b+1])
 
                 delta_x_f[b:b+1] += weight * expert_output
 
